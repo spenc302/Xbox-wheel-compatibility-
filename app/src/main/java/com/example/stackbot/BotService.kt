@@ -4,6 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -17,6 +19,7 @@ import android.os.IBinder
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import kotlin.math.abs
+import com.example.stackbot.profiles.RingTimingProfile
 
 class BotService : Service() {
     private var projection: MediaProjection? = null
@@ -42,6 +45,7 @@ class BotService : Service() {
     private var lastCx = Double.NaN
     private var lastT = 0.0
     private var cooldownUntil = 0.0
+    private val ringProfile = RingTimingProfile()
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -65,6 +69,7 @@ class BotService : Service() {
         y0 = (h * p.getInt("bandTop", 45) / 100.0).toInt()
         y1 = (h * p.getInt("bandBot", 65) / 100.0).toInt()
         prev = null; lastCx = Double.NaN; cooldownUntil = 0.0
+        ringProfile.reset()
 
         thread = HandlerThread("stackbot").also { it.start() }
         handler = Handler(thread!!.looper)
@@ -133,6 +138,37 @@ class BotService : Service() {
             lastCx = cx; lastT = t
         } finally {
             img.close()
+        }
+    }
+
+
+    private fun processRingFrame(img: android.media.Image, tNanos: Long) {
+        val plane = img.planes[0]
+        val buffer = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val offset = y * rowStride + x * pixelStride
+                val r = buffer.get(offset).toInt() and 0xff
+                val g = buffer.get(offset + 1).toInt() and 0xff
+                val b = buffer.get(offset + 2).toInt() and 0xff
+                val a = if (pixelStride >= 4) buffer.get(offset + 3).toInt() and 0xff else 255
+                pixels[y * w + x] = Color.argb(a, r, g, b)
+            }
+        }
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+        try {
+            val decision = ringProfile.onFrame(bitmap, tNanos) ?: return
+            val tapX = decision.x.toFloat() * fullW / w
+            val tapY = decision.y.toFloat() * fullH / h
+            handler.postDelayed({
+                TapService.instance?.tap(tapX, tapY)
+            }, decision.delayMs)
+        } finally {
+            bitmap.recycle()
         }
     }
 

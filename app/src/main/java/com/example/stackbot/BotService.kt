@@ -92,7 +92,12 @@ class BotService : Service() {
     private fun onFrame(r: ImageReader) {
         val img = r.acquireLatestImage() ?: return
         try {
-            val t = System.nanoTime() / 1e9
+            val tNanos = System.nanoTime()
+            if (getSharedPreferences("bot", MODE_PRIVATE).getString("profile", "stack") == "ring") {
+                processRingFrame(img, tNanos)
+                return
+            }
+            val t = tNanos / 1e9
             val plane = img.planes[0]
             val buf = plane.buffer
             val rs = plane.rowStride

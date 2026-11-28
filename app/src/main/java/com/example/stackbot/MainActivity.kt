@@ -12,11 +12,19 @@ import android.widget.*
 class MainActivity : Activity() {
     private val REQ = 1
     private val fields = LinkedHashMap<String, EditText>()
+    private lateinit var profilePicker: Spinner
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         val prefs = getSharedPreferences("bot", MODE_PRIVATE)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 48, 48, 48) }
+
+        profilePicker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Stack (original)", "Ring Timing"))
+            setSelection(if (prefs.getString("profile", "stack") == "ring") 1 else 0)
+        }
+        root.addView(TextView(this).apply { text = "Game profile" })
+        root.addView(profilePicker)
 
         fun add(label: String, key: String, def: Int) {
             root.addView(TextView(this).apply { text = label })
@@ -55,6 +63,7 @@ class MainActivity : Activity() {
 
     private fun start() {
         val ed = getSharedPreferences("bot", MODE_PRIVATE).edit()
+        ed.putString("profile", if (profilePicker.selectedItemPosition == 1) "ring" else "stack")
         fields.forEach { (k, v) -> ed.putInt(k, v.text.toString().toIntOrNull() ?: 0) }
         ed.apply()
         if (TapService.instance == null) {

@@ -51,6 +51,7 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
     private var baselineReady = false
     private var skipFrames = 0
     private var t0 = -1L
+    private var calibrationStartSec: Double? = null
     private var lastDecisionNanos = 0L
     private var frame = 0
     private val lineTrack = Track(0.65f)
@@ -60,6 +61,7 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
         baselineReady = false
         skipFrames = 0
         t0 = -1L
+        calibrationStartSec = null
         lastDecisionNanos = 0L
         lineTrack.clear()
         blockTrack.clear()
@@ -100,9 +102,15 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
         for (i in 0 until n) if (dark[i] >= 2) {
             sx += cosT[i] * dark[i]; sy += sinT[i] * dark[i]; wsum += dark[i]
         }
-        if (wsum < 6) { lineTrack.clear(); return null }
+        if (wsum < 6) {
+            lineTrack.clear()
+            blockTrack.clear()
+            calibrationStartSec = null
+            return null
+        }
         var lineAng = atan2(sy, sx)
         if (lineAng < 0) lineAng += twoPi
+        if (calibrationStartSec == null) calibrationStartSec = tSec
         lineTrack.push(tSec, lineAng)
         if (!baselineReady) {
             initBaseline()
@@ -112,7 +120,7 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
         if (skipFrames > 0) { skipFrames--; return null }
         // Never act on the first apparent target. Observe the game, establish a
         // real pointer track, and let the ring/block detector settle first.
-        if (tSec < cfg.observationSeconds ||
+        if ((calibrationStartSec?.let { tSec - it } ?: 0.0) < cfg.observationSeconds ||
             !lineTrack.isReady(cfg.minTrackSpanSeconds, cfg.minTrackSamples)) return null
 
         var count = 0
@@ -124,6 +132,7 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
         if (count > n * 0.6f) {
             baselineReady = false
             skipFrames = 10
+            calibrationStartSec = tSec
             blockTrack.clear()
             return null
         }

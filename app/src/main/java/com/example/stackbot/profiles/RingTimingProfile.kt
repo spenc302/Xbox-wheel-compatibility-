@@ -21,7 +21,12 @@ data class RingConfig(
     val gapCloseBins: Int = 3,
     val ballMaskRad: Float = 0.10f,
     val latencyMs: Float = 60f,
-    val lookaheadMs: Float = 100f,
+    val lookaheadMs: Float = 350f,
+    val minTapDelayMs: Float = 90f,
+    val observationSeconds: Double = 2.0,
+    val minTrackSpanSeconds: Double = 0.65,
+    val minTrackSamples: Int = 8,
+    val trackWindowSeconds: Double = 0.90,
     val cooldownMs: Long = 450L,
     val tapXFrac: Float = 0.5f,
     val tapYFrac: Float = 0.78f
@@ -105,6 +110,10 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
             skipFrames = 5
         }
         if (skipFrames > 0) { skipFrames--; return null }
+        // Never act on the first apparent target. Observe the game, establish a
+        // real pointer track, and let the ring/block detector settle first.
+        if (tSec < cfg.observationSeconds ||
+            !lineTrack.isReady(cfg.minTrackSpanSeconds, cfg.minTrackSamples)) return null
 
         var count = 0
         for (i in 0 until n) {
@@ -154,13 +163,16 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
             if (gap < bestGap) { bestGap = gap; best = j }
         }
         blockTrack.push(tSec, centers[best])
-        val wB = blockTrack.slope() ?: 0f
+        if (!blockTrack.isReady(cfg.minTrackSpanSeconds, cfg.minTrackSamples)) return null
+        val wB = blockTrack.slope() ?: return null
         val relativeSpeed = abs(wL) - wB * dir
         if (relativeSpeed < 0.3f) return null
         val etaMs = bestGap / relativeSpeed * 1000f
         val delayMs = etaMs - cfg.latencyMs
         if ((tNanos - lastDecisionNanos) / 1_000_000 < cfg.cooldownMs) return null
-        if (delayMs > cfg.lookaheadMs) return null
+        // If the prediction is already too close, skip this pass and wait for
+        // the next rotation rather than issuing an immediate, late tap.
+        if (delayMs < cfg.minTapDelayMs || delayMs > cfg.lookaheadMs) return null
         lastDecisionNanos = tNanos
         if (frame % 30 == 0) Log.d("RingTimingProfile", "pointerSpeed=$wL blockCount=${centers.size} etaMs=$etaMs")
         return TapDecision((w * cfg.tapXFrac).roundToInt(), (h * cfg.tapYFrac).roundToInt(), max(0f, delayMs).toLong())
@@ -214,7 +226,7 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
         private val times = ArrayList<Double>()
         private val angles = ArrayList<Float>()
         private var lastRaw = 0f
-        fun clear() { times.clear(); angles.clear() }
+        fun clear() { times.clear(); angles.clear(); lastRaw = 0f }
         fun push(t: Double, raw: Float) {
             if (angles.isEmpty()) { angles.add(raw); times.add(t) }
             else {
@@ -223,8 +235,11 @@ class RingTimingProfile(private val cfg: RingConfig = RingConfig()) {
                 else { angles.add(angles.last() + d); times.add(t) }
             }
             lastRaw = raw
-            while (times.size > 1 && t - times.first() > 0.30) { times.removeAt(0); angles.removeAt(0) }
+            while (times.size > 1 && t - times.first() > cfg.trackWindowSeconds) { times.removeAt(0); angles.removeAt(0) }
         }
+        fun isReady(minSpan: Double, minSamples: Int): Boolean =
+            times.size >= minSamples && times.last() - times.first() >= minSpan
+
         fun slope(): Float? {
             if (times.size < 3) return null
             val tm = times.average(); val am = angles.average()

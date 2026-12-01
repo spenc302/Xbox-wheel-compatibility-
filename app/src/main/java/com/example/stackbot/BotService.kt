@@ -37,13 +37,13 @@ class BotService : Service() {
     // settings
     private var lead = 0.12
     private var targetX = 0.0
-    private var y0 = 0
-    private var y1 = 0
 
-    // state
-    private var prev: IntArray? = null
+    // Stack detector state
+    private var previousGray: IntArray? = null
     private var lastCx = Double.NaN
     private var lastT = 0.0
+    private var lastVy = Double.NaN
+    private var velocityX = 0.0
     private var cooldownUntil = 0.0
     private val ringProfile = RingTimingProfile()
 
@@ -64,11 +64,14 @@ class BotService : Service() {
         h = (fullH * (w.toFloat() / fullW)).toInt()
 
         val p = getSharedPreferences("bot", MODE_PRIVATE)
-        lead = p.getInt("lead", 120) / 1000.0
-        targetX = p.getInt("target", 50) / 100.0 * w
-        y0 = (h * p.getInt("bandTop", 45) / 100.0).toInt()
-        y1 = (h * p.getInt("bandBot", 65) / 100.0).toInt()
-        prev = null; lastCx = Double.NaN; cooldownUntil = 0.0
+        lead = p.getInt("lead", 120).coerceIn(0, 400) / 1000.0
+        targetX = p.getInt("target", 50).coerceIn(5, 95) / 100.0 * w
+        previousGray = null
+        lastCx = Double.NaN
+        lastT = 0.0
+        lastVy = Double.NaN
+        velocityX = 0.0
+        cooldownUntil = 0.0
         ringProfile.reset()
 
         thread = HandlerThread("stackbot").also { it.start() }
@@ -97,55 +100,134 @@ class BotService : Service() {
                 processRingFrame(img, tNanos)
                 return
             }
-            val t = tNanos / 1e9
-            val plane = img.planes[0]
-            val buf = plane.buffer
-            val rs = plane.rowStride
-            val ps = plane.pixelStride
-            val rows = y1 - y0
-            var cur = prev
-            val first = cur == null
-            if (cur == null) { cur = IntArray(rows * w); prev = cur }
-
-            var n = 0
-            var sx = 0L
-            for (y in y0 until y1) {
-                for (x in 0 until w) {
-                    val o = y * rs + x * ps
-                    val g = ((buf.get(o).toInt() and 0xff) * 77 +
-                            (buf.get(o + 1).toInt() and 0xff) * 150 +
-                            (buf.get(o + 2).toInt() and 0xff) * 29) shr 8
-                    val idx = (y - y0) * w + x
-                    if (!first && abs(g - cur[idx]) > 25) { n++; sx += x }
-                    cur[idx] = g
-                }
-            }
-
-            // Moving block shows up as changed pixels at its leading and trailing edges,
-            // so their mean x sits near the block's centre.
-            if (n < 20 || t < cooldownUntil) { lastCx = Double.NaN; return }
-            val cx = sx.toDouble() / n
-            if (!lastCx.isNaN()) {
-                val v = (cx - lastCx) / (t - lastT)   // px/s in scaled space
-                if (abs(v) > 7) {
-                    val eta = (targetX - cx) / v
-                    if (eta > 0 && eta < 0.5) {
-                        cooldownUntil = t + eta + 0.5
-                        val delayMs = ((eta - lead).coerceAtLeast(0.0) * 1000).toLong()
-                        handler.postDelayed({
-                            TapService.instance?.tap(fullW / 2f, fullH * 0.8f)
-                        }, delayMs)
-                        lastCx = Double.NaN
-                        return
-                    }
-                }
-            }
-            lastCx = cx; lastT = t
+            processStackFrame(img, tNanos)
         } finally {
             img.close()
         }
     }
 
+    /**
+     * Finds the horizontally moving block from localized frame-to-frame motion.
+     * The strongest coherent motion band is used instead of averaging every
+     * changed pixel in a large rectangle (which included the tower and effects).
+     */
+    private fun processStackFrame(img: android.media.Image, tNanos: Long) {
+        val t = tNanos / 1e9
+        val plane = img.planes[0]
+        val buffer = plane.buffer
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val current = IntArray(w * h)
+        val old = previousGray
+        val yMin = (h * 0.38).toInt()
+        val yMax = (h * 0.84).toInt()
+        val rowMotion = IntArray(h)
+
+        for (y in yMin until yMax) {
+            var count = 0
+            val rowOffset = y * rowStride
+            val dstOffset = y * w
+            for (x in 0 until w) {
+                val offset = rowOffset + x * pixelStride
+                val red = buffer.get(offset).toInt() and 0xff
+                val green = buffer.get(offset + 1).toInt() and 0xff
+                val blue = buffer.get(offset + 2).toInt() and 0xff
+                val gray = (red * 77 + green * 150 + blue * 29) shr 8
+                current[dstOffset + x] = gray
+                if (old != null && abs(gray - old[dstOffset + x]) >= 24) count++
+            }
+            rowMotion[y] = count
+        }
+
+        // Save the complete sampled frame; rows outside the play area are ignored
+        // by the detector but retained so the next frame has a consistent baseline.
+        if (old == null) {
+            previousGray = current
+            return
+        }
+        previousGray = current
+        if (t < cooldownUntil) {
+            lastCx = Double.NaN
+            return
+        }
+
+        // Score short vertical windows. A moving rectangular block produces
+        // sustained horizontal motion over several adjacent rows.
+        var bestY = -1
+        var bestScore = 0
+        for (y in (yMin + 4) until (yMax - 4)) {
+            var score = 0
+            for (dy in -4..4) score += rowMotion[y + dy]
+            if (score > bestScore) {
+                bestScore = score
+                bestY = y
+            }
+        }
+        if (bestY < 0 || bestScore < 45) {
+            lastCx = Double.NaN
+            return
+        }
+
+        val xMotion = IntArray(w)
+        for (y in (bestY - 7).coerceAtLeast(yMin)..(bestY + 7).coerceAtMost(yMax - 1)) {
+            val offset = y * w
+            for (x in 0 until w) {
+                if (abs(current[offset + x] - old[offset + x]) >= 24) xMotion[x]++
+            }
+        }
+
+        // Remove isolated sparkle/noise pixels and calculate a weighted centre
+        // from columns that changed across multiple rows.
+        var totalWeight = 0
+        var weightedX = 0L
+        var minX = w
+        var maxX = -1
+        for (x in 0 until w) {
+            val weight = (xMotion[x] - 1).coerceAtLeast(0)
+            if (weight > 0) {
+                totalWeight += weight
+                weightedX += x.toLong() * weight
+                minX = minOf(minX, x)
+                maxX = maxOf(maxX, x)
+            }
+        }
+        if (totalWeight < 12 || maxX - minX < 12 || maxX - minX > w * 0.72) {
+            lastCx = Double.NaN
+            return
+        }
+
+        val cx = weightedX.toDouble() / totalWeight
+        if (!lastCx.isNaN()) {
+            val dt = t - lastT
+            if (dt in 0.015..0.25) {
+                val rawVelocity = (cx - lastCx) / dt
+                if (abs(rawVelocity) in 18.0..1800.0) {
+                    velocityX = if (velocityX == 0.0 || velocityX * rawVelocity < 0) {
+                        rawVelocity
+                    } else {
+                        velocityX * 0.65 + rawVelocity * 0.35
+                    }
+                    val eta = (targetX - cx) / velocityX
+                    // Only schedule a tap when the tracked block is approaching
+                    // the target; ignore detections behind it or implausibly far away.
+                    if (eta in 0.025..0.42) {
+                        val delayMs = ((eta - lead).coerceAtLeast(0.0) * 1000).toLong()
+                        cooldownUntil = t + eta + 0.55
+                        handler.postDelayed({
+                            TapService.instance?.tap(fullW / 2f, fullH * 0.8f)
+                        }, delayMs)
+                        lastCx = Double.NaN
+                        velocityX = 0.0
+                        return
+                    }
+                }
+            }
+        }
+
+        lastCx = cx
+        lastT = t
+        lastVy = bestY.toDouble()
+    }
 
     private fun processRingFrame(img: android.media.Image, tNanos: Long) {
         val plane = img.planes[0]
